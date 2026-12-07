@@ -117,6 +117,7 @@ class S2SyncConnection:
         :raises CouldNotReceiveStatusReceptionError: If the connection is stopped while waiting for the ReceptionStatus message.
         :raises PermanentConnectionError: If a ReceptionStatus message with status PERMANENT_ERROR is received and raise_on_error is True.
         :raises RuntimeError: If a ReceptionStatus message with a status other than OK or PERMANENT_ERROR is received and raise_on_error is True.
+        :raises RuntimeError: If a ReceptionStatus for a message with this message_id is already expected.
         :return: The ReceptionStatus associated with this S2 message.
         """
         return asyncio.run_coroutine_threadsafe(

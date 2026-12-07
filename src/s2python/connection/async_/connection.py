@@ -168,12 +168,10 @@ class S2AsyncConnection:
 
                 if isinstance(s2_msg, ReceptionStatus):
                     logger.debug(
-                        "Message is a reception status for %s so registering in cache.",
+                        "Message is a reception status for %s so passing it to the ReceptionStatusAwaiter.",
                         s2_msg.subject_message_id,
                     )
-                    await self._reception_status_awaiter.receive_reception_status(
-                        s2_msg
-                    )
+                    self._reception_status_awaiter.receive_reception_status(s2_msg)
                 else:
                     logger.debug(
                         "Message is not a reception status, putting it in the received messages queue."
@@ -241,53 +239,46 @@ class S2AsyncConnection:
         :raises CouldNotReceiveStatusReceptionError: If the connection is stopped while waiting for the ReceptionStatus message.
         :raises PermanentConnectionError: If a ReceptionStatus message with status PERMANENT_ERROR is received and raise_on_error is True.
         :raises RuntimeError: If a ReceptionStatus message with a status other than OK or PERMANENT_ERROR is received and raise_on_error is True.
+        :raises RuntimeError: If a ReceptionStatus for a message with this message_id is already expected.
         :return: The ReceptionStatus associated with this S2 message.
         """
-        await self.send_and_forget(s2_msg)
-        logger.debug(
-            "Waiting for ReceptionStatus for %s %s seconds",
-            s2_msg.message_id,
-            timeout_reception_status,
-        )
-        tasks: list[asyncio.Task] = []
-        done: set[asyncio.Task]
-        try:
-            reception_status_task = self._eventloop.create_task(
-                self._reception_status_awaiter.wait_for_reception_status(
-                    s2_msg.message_id, timeout_reception_status
-                )
+        with self._reception_status_awaiter.expect(
+            s2_msg.message_id
+        ) as reception_status_future:
+            await self.send_and_forget(s2_msg)
+            logger.debug(
+                "Waiting for ReceptionStatus for %s %s seconds",
+                s2_msg.message_id,
+                timeout_reception_status,
             )
-            tasks.append(reception_status_task)
             stop_event_task = self._eventloop.create_task(self._wait_till_stop())
-            tasks.append(stop_event_task)
-
-            (done, _) = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            # Collect every task result so concurrently completed tasks cannot leak exceptions.
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        reception_status = None
-        if reception_status_task in done:
             try:
-                reception_status = reception_status_task.result()
-            except (TimeoutError, asyncio.TimeoutError):
-                logger.error(
-                    "Did not receive a reception status on time for %s",
-                    s2_msg.message_id,
+                (done, _) = await asyncio.wait(
+                    (reception_status_future, stop_event_task),
+                    timeout=timeout_reception_status,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                self._stop_event.set()
-                raise
+            finally:
+                stop_event_task.cancel()
+                # Collect the task result so it cannot leak an exception.
+                await asyncio.gather(stop_event_task, return_exceptions=True)
 
         if stop_event_task in done:
             stop_event_task.result()
 
-        if reception_status is None:
+        if reception_status_future.done():
+            reception_status = reception_status_future.result()
+        elif stop_event_task in done:
             raise CouldNotReceiveStatusReceptionError(
                 f"Connection stopped while waiting for ReceptionStatus for message {s2_msg.message_id}"
             )
+        else:
+            error = (
+                f"Did not receive a reception status on time for {s2_msg.message_id}"
+            )
+            logger.error(error)
+            self._stop_event.set()
+            raise TimeoutError(error)
 
         if raise_on_error:
             if reception_status.status == ReceptionStatusValues.PERMANENT_ERROR:

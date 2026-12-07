@@ -6,59 +6,57 @@ Apache2 license on 31-08-2024.
 """
 
 import asyncio
+import logging
 import uuid
-from typing import Dict
+from contextlib import contextmanager
+from typing import Dict, Iterator
 
 from s2python.common import ReceptionStatus
 
+logger = logging.getLogger("s2python")
+
 
 class ReceptionStatusAwaiter:
-    """Notify coroutines waiting for a `ReceptionStatus` by subject message ID.
+    """Hand each `ReceptionStatus` to the coroutine expecting it, by subject message ID.
 
-    Reception statuses are single-consumer: once awaited, they are removed."""
+    A reception status that nobody expects is dropped."""
 
-    received: Dict[uuid.UUID, ReceptionStatus]
-    awaiting: Dict[uuid.UUID, asyncio.Event]
+    awaiting: Dict[uuid.UUID, asyncio.Future[ReceptionStatus]]
 
     def __init__(self) -> None:
-        self.received = {}
         self.awaiting = {}
 
-    async def wait_for_reception_status(
-        self, message_id: uuid.UUID, timeout_reception_status: float
-    ) -> ReceptionStatus:
+    @contextmanager
+    def expect(
+        self, message_id: uuid.UUID
+    ) -> Iterator[asyncio.Future[ReceptionStatus]]:
+        """Yield a future for the reception status of message_id, while the context lasts.
 
-        existing = self.received.pop(message_id, None)
-        if existing is not None:
-            return existing
+        Enter before sending the message: its status may arrive during the send.
+        Raises RuntimeError if message_id is already expected.
+        """
+        if message_id in self.awaiting:
+            raise RuntimeError(
+                f"Already expecting a ReceptionStatus for message_id {message_id}"
+            )
 
-        received_event = self.awaiting.get(message_id)
-        if received_event is None:
-            received_event = asyncio.Event()
-            self.awaiting[message_id] = received_event
-
+        self.awaiting[message_id] = asyncio.get_running_loop().create_future()
         try:
-            await asyncio.wait_for(received_event.wait(), timeout_reception_status)
-            return self.received.pop(message_id)
+            yield self.awaiting[message_id]
         finally:
-            self.awaiting.pop(message_id, None)
+            del self.awaiting[message_id]
 
-    async def receive_reception_status(self, reception_status: ReceptionStatus) -> None:
+    def receive_reception_status(self, reception_status: ReceptionStatus) -> None:
         if not isinstance(reception_status, ReceptionStatus):
             raise RuntimeError(
                 f"Expected a ReceptionStatus but received message {reception_status}"
             )
 
-        mid = reception_status.subject_message_id
-
-        if mid in self.received:
-            raise RuntimeError(
-                f"ReceptionStatus for message_subject_id {mid} has already been received!"
+        reception_status_future = self.awaiting.get(reception_status.subject_message_id)
+        if reception_status_future is None or reception_status_future.done():
+            logger.debug(
+                "Dropping unexpected reception status for %s",
+                reception_status.subject_message_id,
             )
-
-        self.received[mid] = reception_status
-
-        awaiting = self.awaiting.get(mid)
-        if awaiting is not None:
-            awaiting.set()
-            self.awaiting.pop(mid, None)
+        else:
+            reception_status_future.set_result(reception_status)
