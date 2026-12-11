@@ -5,7 +5,6 @@ https://github.com/flexiblepower/s2-analyzer/blob/main/backend/test/s2_analyzer_
 under Apache2 license on 31-08-2024.
 """
 
-import asyncio
 import datetime
 import uuid
 from unittest import IsolatedAsyncioTestCase
@@ -20,7 +19,7 @@ from s2python.reception_status_awaiter import ReceptionStatusAwaiter
 
 
 class ReceptionStatusAwaiterTest(IsolatedAsyncioTestCase):
-    async def test__wait_for_reception_status__receive_while_waiting(self):
+    async def test__expect__receive_while_expecting(self) -> None:
         # Arrange
         awaiter = ReceptionStatusAwaiter()
         message_id = uuid.uuid4()
@@ -29,81 +28,41 @@ class ReceptionStatusAwaiterTest(IsolatedAsyncioTestCase):
         )
 
         # Act
-        wait_task = asyncio.create_task(
-            awaiter.wait_for_reception_status(message_id, 1.0)
-        )
-        should_be_waiting_still = not wait_task.done()
-        await awaiter.receive_reception_status(s2_reception_status)
-        await wait_task
-        received_s2_reception_status = wait_task.result()
+        with awaiter.expect(message_id) as reception_status_future:
+            should_be_waiting_still = not reception_status_future.done()
+            awaiter.receive_reception_status(s2_reception_status)
+            received_s2_reception_status = await reception_status_future
 
         # Assert
-        expected_s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
-            subject_message_id=message_id, status=ReceptionStatusValues.OK
-        )
-
         self.assertTrue(should_be_waiting_still)
-        self.assertEqual(expected_s2_reception_status, received_s2_reception_status)
+        self.assertEqual(s2_reception_status, received_s2_reception_status)
+        self.assertEqual(awaiter.awaiting, {})
 
-    async def test__wait_for_reception_status__already_received(self):
+    async def test__expect__raises_when_already_expected(self) -> None:
         # Arrange
         awaiter = ReceptionStatusAwaiter()
         message_id = uuid.uuid4()
-        s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
-            subject_message_id=message_id, status=ReceptionStatusValues.OK
-        )
 
-        # Act
-        await awaiter.receive_reception_status(s2_reception_status)
-        received_s2_reception_status = await awaiter.wait_for_reception_status(
-            message_id, 1.0
-        )
+        # Act / Assert
+        with awaiter.expect(message_id):
+            with self.assertRaises(RuntimeError):
+                with awaiter.expect(message_id):
+                    pass
+            still_expected = message_id in awaiter.awaiting
 
-        # Assert
-        expected_s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
-            subject_message_id=message_id, status=ReceptionStatusValues.OK
-        )
-        self.assertEqual(expected_s2_reception_status, received_s2_reception_status)
+        self.assertTrue(still_expected)
 
-    async def test__wait_for_reception_status__multiple_receive_while_waiting(self):
+    async def test__expect__no_longer_expected_after_error(self) -> None:
         # Arrange
         awaiter = ReceptionStatusAwaiter()
-        message_id = uuid.uuid4()
-        s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
-            subject_message_id=message_id, status=ReceptionStatusValues.OK
-        )
 
         # Act
-        wait_task_1 = asyncio.create_task(
-            awaiter.wait_for_reception_status(message_id, 1.0)
-        )
-        wait_task_2 = asyncio.create_task(
-            awaiter.wait_for_reception_status(message_id, 1.0)
-        )
-        should_be_waiting_still_1 = not wait_task_1.done()
-        should_be_waiting_still_2 = not wait_task_2.done()
-        await awaiter.receive_reception_status(s2_reception_status)
-        results = await asyncio.gather(wait_task_1, wait_task_2, return_exceptions=True)
+        with self.assertRaises(ValueError):
+            with awaiter.expect(uuid.uuid4()):
+                raise ValueError()
 
         # Assert
-        expected_s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
-            subject_message_id=message_id, status=ReceptionStatusValues.OK
-        )
-
-        self.assertTrue(should_be_waiting_still_1)
-        self.assertTrue(should_be_waiting_still_2)
-
-        successful_results = [
-            result for result in results if not isinstance(result, Exception)
-        ]
-        exception_results = [
-            result for result in results if isinstance(result, Exception)
-        ]
-
-        self.assertEqual(1, len(successful_results))
-        self.assertEqual(1, len(exception_results))
-        self.assertEqual(expected_s2_reception_status, successful_results[0])
-        self.assertIsInstance(exception_results[0], asyncio.TimeoutError)
+        self.assertEqual(awaiter.awaiting, {})
 
     async def test__receive_reception_status__wrong_message(self):
         # Arrange
@@ -117,63 +76,36 @@ class ReceptionStatusAwaiterTest(IsolatedAsyncioTestCase):
 
         # Act / Assert
         with self.assertRaises(RuntimeError):
-            await awaiter.receive_reception_status(s2_msg)  # type: ignore[arg-type]
+            awaiter.receive_reception_status(s2_msg)  # type: ignore[arg-type]
 
-    async def test__receive_reception_status__received_duplicate(self):
+    async def test__receive_reception_status__drops_duplicate(self) -> None:
+        # Arrange
+        awaiter = ReceptionStatusAwaiter()
+        message_id = uuid.uuid4()
+        s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
+            subject_message_id=message_id, status=ReceptionStatusValues.OK
+        )
+        duplicate = ReceptionStatus(  # pyright: ignore[reportCallIssue]
+            subject_message_id=message_id, status=ReceptionStatusValues.TEMPORARY_ERROR
+        )
+
+        # Act
+        with awaiter.expect(message_id) as reception_status_future:
+            awaiter.receive_reception_status(s2_reception_status)
+            awaiter.receive_reception_status(duplicate)
+
+        # Assert
+        self.assertEqual(s2_reception_status, reception_status_future.result())
+
+    async def test__receive_reception_status__drops_unexpected(self) -> None:
         # Arrange
         awaiter = ReceptionStatusAwaiter()
         s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
             subject_message_id=uuid.uuid4(), status=ReceptionStatusValues.OK
         )
 
-        # Act / Assert
-        await awaiter.receive_reception_status(s2_reception_status)
-        with self.assertRaises(RuntimeError):
-            await awaiter.receive_reception_status(s2_reception_status)
-
-    async def test__receive_reception_status__receive_no_awaiting(self):
-        # Arrange
-        awaiter = ReceptionStatusAwaiter()
-        message_id = uuid.uuid4()
-        s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
-            subject_message_id=message_id, status=ReceptionStatusValues.OK
-        )
-
         # Act
-        await awaiter.receive_reception_status(s2_reception_status)
+        awaiter.receive_reception_status(s2_reception_status)
 
         # Assert
-        expected_received = {
-            message_id: ReceptionStatus(  # pyright: ignore[reportCallIssue]
-                subject_message_id=message_id, status=ReceptionStatusValues.OK
-            )
-        }
-        self.assertEqual(awaiter.received, expected_received)
-        self.assertEqual(awaiter.awaiting, {})
-
-    async def test__receive_reception_status__receive_with_awaiting(self):
-        # Arrange
-        awaiter = ReceptionStatusAwaiter()
-        awaiting_event = asyncio.Event()
-        message_id = uuid.uuid4()
-        awaiter.awaiting = {message_id: awaiting_event}
-        s2_reception_status = ReceptionStatus(  # pyright: ignore[reportCallIssue]
-            subject_message_id=message_id, status=ReceptionStatusValues.OK
-        )
-
-        # Act
-        should_not_be_set = not awaiting_event.is_set()
-        await awaiter.receive_reception_status(s2_reception_status)
-        should_be_set = awaiting_event.is_set()
-
-        # Assert
-        expected_received = {
-            message_id: ReceptionStatus(  # pyright: ignore[reportCallIssue]
-                subject_message_id=message_id, status=ReceptionStatusValues.OK
-            )
-        }
-
-        self.assertTrue(should_not_be_set)
-        self.assertTrue(should_be_set)
-        self.assertEqual(awaiter.received, expected_received)
         self.assertEqual(awaiter.awaiting, {})

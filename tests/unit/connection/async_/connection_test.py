@@ -32,31 +32,11 @@ class _EmptyMessageAsyncMedium(S2AsyncMediumConnection):
         pass
 
 
-class _BlockingReceptionStatusAwaiter:
-    def __init__(self) -> None:
-        self.waiting = asyncio.Event()
-        self.done = asyncio.Event()
-
-    async def wait_for_reception_status(
-        self, _: uuid.UUID, __: float
-    ) -> ReceptionStatus:  # pyright: ignore [reportReturnType]
-        self.waiting.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            self.done.set()
-
-
-class _ResultReceptionStatusAwaiter:
-    def __init__(self, result) -> None:
-        self.result = result
-
-    async def wait_for_reception_status(
-        self, _: uuid.UUID, __: float
-    ) -> ReceptionStatus:
-        if isinstance(self.result, BaseException):
-            raise self.result
-        return self.result
+async def _messages(
+    *messages: UnparsedMediumData,
+) -> AsyncGenerator[UnparsedMediumData, None]:
+    for message in messages:
+        yield message
 
 
 class _FailingStopConnection(S2AsyncConnection):
@@ -76,6 +56,22 @@ class _BlockingStopConnection(S2AsyncConnection):
             await super()._wait_till_stop()
         finally:
             self.stop_waiter_done.set()
+
+
+class _ReceiveWhileDrainingStopConnection(S2AsyncConnection):
+    def __init__(
+        self, medium: S2AsyncMediumConnection, reception_status: ReceptionStatus
+    ) -> None:
+        super().__init__(medium)
+        self.reception_status = reception_status
+
+    async def _wait_till_stop(self) -> None:
+        try:
+            await super()._wait_till_stop()
+        finally:
+            self._reception_status_awaiter.receive_reception_status(
+                self.reception_status
+            )
 
 
 class _RecordingTaskFactory:
@@ -136,18 +132,25 @@ class AsyncConnectionTest(IsolatedAsyncioTestCase):
             subject_message_id=self.message.message_id, status=status
         )
 
-    async def test__send_msg_and_await_reception_status__send_msg_cancellation_drains_reception_status_task(
+    def receive_while_sending(
+        self, connection: S2AsyncConnection, reception_status: ReceptionStatus
+    ) -> None:
+        connection._medium.send = AsyncMock(
+            side_effect=lambda _: connection._reception_status_awaiter.receive_reception_status(
+                reception_status
+            )
+        )
+
+    async def test__send_msg_and_await_reception_status__send_msg_cancellation_drains_stop_task(
         self,
     ) -> None:
         # Arrange
-        connection = S2AsyncConnection(_EmptyMessageAsyncMedium())
-        awaiter = _BlockingReceptionStatusAwaiter()
-        connection._reception_status_awaiter = awaiter
+        connection = _BlockingStopConnection(_EmptyMessageAsyncMedium())
 
         send_task = asyncio.create_task(
             connection.send_msg_and_await_reception_status(self.message)
         )
-        await awaiter.waiting.wait()
+        await connection.stop_waiting.wait()
 
         # Act
         send_task.cancel()
@@ -156,7 +159,8 @@ class AsyncConnectionTest(IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await send_task
 
-        self.assertTrue(awaiter.done.is_set())
+        self.assertTrue(connection.stop_waiter_done.is_set())
+        self.assertEqual({}, connection._reception_status_awaiter.awaiting)
 
     async def test__send_msg_and_await_reception_status__returns_reception_status(
         self,
@@ -164,9 +168,7 @@ class AsyncConnectionTest(IsolatedAsyncioTestCase):
         # Arrange
         connection = _BlockingStopConnection(_EmptyMessageAsyncMedium())
         expected_status = self.reception_status()
-        connection._reception_status_awaiter = _ResultReceptionStatusAwaiter(
-            expected_status
-        )
+        self.receive_while_sending(connection, expected_status)
 
         # Act
         received_status = await connection.send_msg_and_await_reception_status(
@@ -177,47 +179,51 @@ class AsyncConnectionTest(IsolatedAsyncioTestCase):
         self.assertEqual(expected_status, received_status)
         self.assertTrue(connection.stop_waiter_done.is_set())
         self.assertFalse(connection._stop_event.is_set())
+        self.assertEqual({}, connection._reception_status_awaiter.awaiting)
 
     async def test__send_msg_and_await_reception_status__times_out_and_stops_connection(
         self,
     ) -> None:
         # Arrange
         connection = _BlockingStopConnection(_EmptyMessageAsyncMedium())
-        connection._reception_status_awaiter = _ResultReceptionStatusAwaiter(
-            asyncio.TimeoutError()
-        )
 
         # Act & Assert
-        with self.assertRaises(asyncio.TimeoutError):
-            await connection.send_msg_and_await_reception_status(self.message)
-
-        self.assertTrue(connection._stop_event.is_set())
-        self.assertTrue(connection.stop_waiter_done.is_set())
-
-    async def test__send_msg_and_await_reception_status__real_timeout_stops_connection(
-        self,
-    ) -> None:
-        connection = S2AsyncConnection(_EmptyMessageAsyncMedium())
-
         with self.assertRaises(asyncio.TimeoutError):
             await connection.send_msg_and_await_reception_status(
                 self.message, timeout_reception_status=0
             )
 
         self.assertTrue(connection._stop_event.is_set())
+        self.assertTrue(connection.stop_waiter_done.is_set())
         self.assertEqual({}, connection._reception_status_awaiter.awaiting)
 
-    async def test__send_msg_and_await_reception_status__stopping_connection_drains_reception_status_task(
+    async def test__send_msg_and_await_reception_status__returns_reception_status_received_while_draining(
         self,
     ) -> None:
         # Arrange
-        connection = S2AsyncConnection(_EmptyMessageAsyncMedium())
-        awaiter = _BlockingReceptionStatusAwaiter()
-        connection._reception_status_awaiter = awaiter
+        expected_status = self.reception_status()
+        connection = _ReceiveWhileDrainingStopConnection(
+            _EmptyMessageAsyncMedium(), expected_status
+        )
+
+        # Act
+        received_status = await connection.send_msg_and_await_reception_status(
+            self.message, timeout_reception_status=0
+        )
+
+        # Assert
+        self.assertEqual(expected_status, received_status)
+        self.assertFalse(connection._stop_event.is_set())
+
+    async def test__send_msg_and_await_reception_status__stopping_connection_drains_stop_task(
+        self,
+    ) -> None:
+        # Arrange
+        connection = _BlockingStopConnection(_EmptyMessageAsyncMedium())
         send_task = asyncio.create_task(
             connection.send_msg_and_await_reception_status(self.message)
         )
-        await awaiter.waiting.wait()
+        await connection.stop_waiting.wait()
 
         # Act
         await connection.stop()
@@ -228,50 +234,19 @@ class AsyncConnectionTest(IsolatedAsyncioTestCase):
             "Connection stopped while waiting for ReceptionStatus",
         ):
             await send_task
-        self.assertTrue(awaiter.done.is_set())
+        self.assertTrue(connection.stop_waiter_done.is_set())
+        self.assertEqual({}, connection._reception_status_awaiter.awaiting)
 
     async def test__send_msg_and_await_reception_status__send_msg_observes_stop_task_exception(
         self,
     ) -> None:
         # Arrange
         connection = _FailingStopConnection(_EmptyMessageAsyncMedium())
-        connection._reception_status_awaiter = _ResultReceptionStatusAwaiter(
-            self.reception_status()
-        )
+        self.receive_while_sending(connection, self.reception_status())
 
         # Act & Assert
         with self.assertRaisesRegex(RuntimeError, "stop waiter failed"):
             await connection.send_msg_and_await_reception_status(self.message)
-
-    async def test__send_msg_and_await_reception_status__propagates_reception_status_exception(
-        self,
-    ) -> None:
-        # Arrange
-        connection = _BlockingStopConnection(_EmptyMessageAsyncMedium())
-        connection._reception_status_awaiter = _ResultReceptionStatusAwaiter(
-            ValueError("reception status waiter failed")
-        )
-
-        # Act & Assert
-        with self.assertRaisesRegex(ValueError, "reception status waiter failed"):
-            await connection.send_msg_and_await_reception_status(self.message)
-
-        self.assertTrue(connection.stop_waiter_done.is_set())
-
-    async def test__send_msg_and_await_reception_status__propagates_child_cancellation(
-        self,
-    ) -> None:
-        # Arrange
-        connection = _BlockingStopConnection(_EmptyMessageAsyncMedium())
-        connection._reception_status_awaiter = _ResultReceptionStatusAwaiter(
-            asyncio.CancelledError()
-        )
-
-        # Act & Assert
-        with self.assertRaises(asyncio.CancelledError):
-            await connection.send_msg_and_await_reception_status(self.message)
-
-        self.assertTrue(connection.stop_waiter_done.is_set())
 
     async def test__send_msg_and_await_reception_status__raises_on_permanent_error(
         self,
@@ -281,9 +256,7 @@ class AsyncConnectionTest(IsolatedAsyncioTestCase):
         permanent_error_status = self.reception_status(
             ReceptionStatusValues.PERMANENT_ERROR
         )
-        connection._reception_status_awaiter = _ResultReceptionStatusAwaiter(
-            permanent_error_status
-        )
+        self.receive_while_sending(connection, permanent_error_status)
 
         # Act & Assert
         with self.assertRaises(PermanentConnectionError):
@@ -297,9 +270,7 @@ class AsyncConnectionTest(IsolatedAsyncioTestCase):
         permanent_error_status = self.reception_status(
             ReceptionStatusValues.PERMANENT_ERROR
         )
-        connection._reception_status_awaiter = _ResultReceptionStatusAwaiter(
-            permanent_error_status
-        )
+        self.receive_while_sending(connection, permanent_error_status)
 
         # Act
         received_status = await connection.send_msg_and_await_reception_status(
@@ -308,6 +279,19 @@ class AsyncConnectionTest(IsolatedAsyncioTestCase):
 
         # Assert
         self.assertEqual(permanent_error_status, received_status)
+
+    async def test___receive_messages__survives_duplicate_reception_status(
+        self,
+    ) -> None:
+        # Arrange
+        connection = S2AsyncConnection(_EmptyMessageAsyncMedium())
+        reception_status = self.reception_status().to_json()
+        connection._medium.messages = Mock(
+            return_value=_messages(reception_status, reception_status)
+        )
+
+        # Act & Assert
+        await connection._receive_messages()
 
     async def test__run__graceful_stop_drains_background_tasks(self) -> None:
         # Arrange
